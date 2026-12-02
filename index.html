@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Watch Together</title>
+<style>
+:root{--bg:#15171f;--panel:#1e212c;--line:#2e3242;--text:#ece9f2;--mute:#9a97a8;--accent:#f2b84b;--ok:#6fcf97;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,sans-serif}
+header{padding:14px 18px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+h1{font-size:1.15rem;margin:0}
+#status{color:var(--mute);font-size:.9rem}
+#status.on{color:var(--ok)}
+main{display:grid;grid-template-columns:1fr 320px;gap:14px;padding:14px;max-width:1300px;margin:auto}
+@media(max-width:800px){main{grid-template-columns:1fr}}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px}
+#lobby{max-width:460px;margin:40px auto;padding:0 14px}
+#lobby .panel{display:grid;gap:10px}
+input,button{font:inherit;border-radius:8px;border:1px solid var(--line);padding:10px 12px;background:#12141b;color:var(--text);min-width:0}
+button{background:var(--accent);color:#1a1405;border:0;font-weight:600;cursor:pointer}
+button.alt{background:transparent;color:var(--text);border:1px solid var(--line)}
+button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.row{display:flex;gap:8px}.row input{flex:1}
+#stage{aspect-ratio:16/9;background:#000;border-radius:8px;overflow:hidden;position:relative}
+#stage video,#stage iframe{width:100%;height:100%;border:0;display:block}
+#count{position:absolute;inset:0;display:none;align-items:center;justify-content:center;font-size:6rem;font-weight:700;background:#000a;color:var(--accent)}
+#note{color:var(--mute);font-size:.85rem;margin:8px 0 0}
+#chat{display:flex;flex-direction:column;height:480px}
+#log{flex:1;overflow:auto;display:flex;flex-direction:column;gap:6px;margin-bottom:8px}
+.m{padding:6px 10px;border-radius:8px;background:#12141b;max-width:90%;overflow-wrap:anywhere}
+.m.me{align-self:flex-end;background:#3a3017}
+.m.sys{align-self:center;background:none;color:var(--mute);font-size:.82rem}
+.hidden{display:none!important}
+</style>
+</head>
+<body>
+<header><h1>Watch Together</h1><span id="status">Not connected</span></header>
+
+<section id="lobby">
+  <div class="panel">
+    <strong>Start a room</strong>
+    <button id="create">Create room</button>
+    <strong>Or join your friend</strong>
+    <div class="row"><input id="code" placeholder="Room code" autocapitalize="characters"><button id="join">Join</button></div>
+    <p id="lobbyMsg" class="m sys"></p>
+  </div>
+</section>
+
+<main id="app" class="hidden">
+  <div>
+    <div class="panel">
+      <div class="row"><input id="link" placeholder="Paste Internet Archive link"><button id="load">Load for both</button></div>
+      <p id="note">Works with archive.org item links (best), direct .mp4/.webm links, and Google Drive links.</p>
+    </div>
+    <div class="panel" style="margin-top:14px">
+      <div id="stage"><video id="v" controls playsinline></video><div id="count"></div></div>
+      <div id="fallbackBar" class="row hidden" style="margin-top:10px">
+        <button id="go">Start together (3-2-1)</button>
+      </div>
+    </div>
+  </div>
+  <div class="panel" id="chat">
+    <div id="log"></div>
+    <div class="row"><input id="msg" placeholder="Type a message"><button id="send">Send</button></div>
+  </div>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const v = $('v'), PREFIX = 'wt-room-';
+let peer, conn, remote = false, cur = null, iframeMode = false;
+
+function setStatus(t, on){ $('status').textContent = t; $('status').className = on ? 'on' : ''; }
+function say(text, cls){
+  const d = document.createElement('div'); d.className = 'm ' + (cls || ''); d.textContent = text;
+  $('log').appendChild(d); $('log').scrollTop = 1e9;
+}
+function send(o){ if(conn && conn.open) conn.send(o); }
+
+/* ---------- Connection ---------- */
+function showApp(){ $('lobby').classList.add('hidden'); $('app').classList.remove('hidden'); }
+
+function wire(c){
+  conn = c;
+  c.on('open', () => {
+    setStatus('Connected', true); showApp(); say('Friend connected', 'sys');
+    if(cur) send({t:'load', src:cur});
+  });
+  c.on('data', onData);
+  c.on('close', () => { setStatus('Friend left'); say('Friend disconnected', 'sys'); });
+}
+
+$('create').onclick = () => {
+  const code = Math.random().toString(36).slice(2, 7).toUpperCase();
+  peer = new Peer(PREFIX + code);
+  peer.on('open', () => { setStatus('Room ' + code + ' - waiting for friend'); showApp(); say('Share this room code with your friend: ' + code, 'sys'); });
+  peer.on('connection', wire);
+  peer.on('error', e => { $('lobbyMsg').textContent = 'Error: ' + e.type; });
+};
+
+$('join').onclick = () => {
+  const code = $('code').value.trim().toUpperCase(); if(!code) return;
+  peer = new Peer();
+  peer.on('open', () => wire(peer.connect(PREFIX + code, {reliable:true})));
+  peer.on('error', e => { $('lobbyMsg').textContent = e.type === 'peer-unavailable' ? 'Room not found.' : 'Error: ' + e.type; });
+};
+
+/* ---------- Video loading ---------- */
+function driveId(url){
+  const m = url.match(/drive\.google\.com.*?\/d\/([\w-]+)/) || url.match(/drive\.google\.com.*?[?&]id=([\w-]+)/);
+  return m ? m[1] : null;
+}
+
+async function archiveUrl(link){
+  const m = link.match(/archive\.org\/(?:details|download)\/([^\/?#]+)(?:\/([^?#]+))?/);
+  if(!m) return null;
+  const id = m[1];
+  let name = m[2] ? decodeURIComponent(m[2]) : null;
+  if(!name){
+    const j = await (await fetch('https://archive.org/metadata/' + id)).json();
+    const vids = (j.files || []).filter(f => /\.(mp4|m4v|webm)$/i.test(f.name));
+    if(!vids.length) throw new Error('No MP4 or WebM file in that Internet Archive item.');
+    const best = vids.find(f => /h\.264|mpeg4/i.test(f.format || '')) || vids.find(f => /\.(mp4|m4v)$/i.test(f.name)) || vids[0];
+    name = best.name;
+  }
+  return 'https://archive.org/download/' + id + '/' + name.split('/').map(encodeURIComponent).join('/');
+}
+
+function loadVideo(src){
+  cur = src; iframeMode = false;
+  $('stage').querySelectorAll('iframe').forEach(f => f.remove());
+  v.classList.remove('hidden'); $('fallbackBar').classList.add('hidden');
+  v.src = src.kind === 'drive' ? 'https://drive.google.com/uc?export=download&id=' + src.id : src.url;
+  v.load();
+  say('Video loaded', 'sys');
+}
+
+function useIframe(){
+  if(iframeMode) return; iframeMode = true;
+  v.pause(); v.classList.add('hidden');
+  const f = document.createElement('iframe');
+  f.src = 'https://drive.google.com/file/d/' + cur.id + '/preview';
+  f.allow = 'autoplay; fullscreen'; f.allowFullscreen = true;
+  $('stage').appendChild(f);
+  $('fallbackBar').classList.remove('hidden');
+  say('Drive blocked direct playback, so switched to Drive’s own player. Use “Start together” and both press play on the countdown.', 'sys');
+}
+v.addEventListener('error', () => {
+  if(!cur) return;
+  if(cur.kind === 'drive') useIframe();
+  else say('This video could not be played. Try another file from the item, or an MP4/WebM link.', 'sys');
+});
+
+$('load').onclick = async () => {
+  const link = $('link').value.trim(); if(!link) return;
+  let src = null;
+  try{
+    const a = await archiveUrl(link);
+    if(a) src = {kind:'direct', url:a};
+    else if(driveId(link)) src = {kind:'drive', id:driveId(link)};
+    else if(/^https?:\/\/.+/i.test(link)) src = {kind:'direct', url:link};
+  }catch(e){ say(e.message || 'Could not read that link.', 'sys'); return; }
+  if(!src){ say('Paste an Internet Archive, Google Drive, or direct video link.', 'sys'); return; }
+  loadVideo(src); send({t:'load', src});
+};
+
+/* ---------- Synced actions ---------- */
+function act(fn){ remote = true; fn(); setTimeout(() => remote = false, 250); }
+
+v.addEventListener('play',   () => { if(!remote) send({t:'play',  time:v.currentTime}); });
+v.addEventListener('pause',  () => { if(!remote) send({t:'pause', time:v.currentTime}); });
+v.addEventListener('seeked', () => { if(!remote) send({t:'seek',  time:v.currentTime}); });
+v.addEventListener('ratechange', () => { if(!remote) send({t:'rate', rate:v.playbackRate}); });
+
+function countdown(){
+  const el = $('count'); el.style.display = 'flex'; let n = 3; el.textContent = n;
+  const iv = setInterval(() => {
+    n--; if(n > 0){ el.textContent = n; return; }
+    clearInterval(iv); el.textContent = 'Play!';
+    setTimeout(() => el.style.display = 'none', 800);
+    if(!iframeMode) act(() => v.play().catch(() => say('Tap play once to allow playback.', 'sys')));
+  }, 1000);
+}
+$('go').onclick = () => { send({t:'countdown'}); countdown(); };
+
+function onData(d){
+  switch(d.t){
+    case 'chat': say(d.text); break;
+    case 'load': loadVideo(d.src); break;
+    case 'play': act(() => { if(Math.abs(v.currentTime - d.time) > .7) v.currentTime = d.time; v.play().catch(() => say('Tap play once to allow playback.', 'sys')); }); break;
+    case 'pause': act(() => { v.pause(); v.currentTime = d.time; }); break;
+    case 'seek': act(() => { v.currentTime = d.time; }); break;
+    case 'rate': act(() => { v.playbackRate = d.rate; }); break;
+    case 'countdown': countdown(); break;
+  }
+}
+
+/* ---------- Chat ---------- */
+function sendMsg(){
+  const t = $('msg').value.trim(); if(!t) return;
+  send({t:'chat', text:t}); say(t, 'me'); $('msg').value = '';
+}
+$('send').onclick = sendMsg;
+$('msg').addEventListener('keydown', e => { if(e.key === 'Enter') sendMsg(); });
+</script>
+</body>
+</html>
